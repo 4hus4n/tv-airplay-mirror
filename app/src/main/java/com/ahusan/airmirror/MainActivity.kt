@@ -45,6 +45,7 @@ class MainActivity : AppCompatActivity(), AirPlayServer.Listener, SenderServer.L
     private var pendingUpdate: Updater.Info? = null
     private var updating = false
     private var multicastLock: WifiManager.MulticastLock? = null
+    private var wifiLock: WifiManager.WifiLock? = null
     private val serverExec = Executors.newSingleThreadExecutor()
     private var serverRunning = false
     private var mirroring = false
@@ -88,6 +89,10 @@ class MainActivity : AppCompatActivity(), AirPlayServer.Listener, SenderServer.L
         for (id in tiles.keys.toList()) removeTile(id)
         multicastLock?.let { if (it.isHeld) it.release() }
         multicastLock = null
+        wifiLock?.let { if (it.isHeld) it.release() }
+        wifiLock = null
+        ui.removeCallbacks(stats)
+        statsOn = false
         super.onStop()
     }
 
@@ -102,7 +107,7 @@ class MainActivity : AppCompatActivity(), AirPlayServer.Listener, SenderServer.L
         val code = requireCode()
         serverRunning = true
         serverExec.execute {
-            val port = server.start(name, mac, key, 1920, 1080, 60, code)
+            val port = server.start(name, mac, key, 1920, 1080, 30, code)
             ui.post {
                 if (port <= 0) serverRunning = false
                 statusText.text = if (port > 0) "IP ${localIp() ?: "unknown"} · waiting for a device"
@@ -186,7 +191,9 @@ class MainActivity : AppCompatActivity(), AirPlayServer.Listener, SenderServer.L
             tileOrder.add(id)
             ui.post {
                 if (tiles[id] === t && t.view == null) {
-                    stage.addView(t.createView(stage))
+                    val alone = tiles.size == 1
+                    if (!alone) for (other in tiles.values) if (other !== t) other.makeShared()
+                    stage.addView(t.createView(stage, alone))
                     relabel()
                 }
             }
@@ -302,7 +309,30 @@ class MainActivity : AppCompatActivity(), AirPlayServer.Listener, SenderServer.L
             showToast("Disconnected")
             return true
         }
+        if ((keyCode == KeyEvent.KEYCODE_DPAD_CENTER || keyCode == KeyEvent.KEYCODE_ENTER) && mirroring) {
+            statsOn = !statsOn
+            ui.removeCallbacks(stats)
+            if (statsOn) { statsBase.clear(); ui.post(stats) } else toast.visibility = View.GONE
+            return true
+        }
         return super.onKeyDown(keyCode, event)
+    }
+
+    // OK on the remote while mirroring: live numbers, to see where a slow picture comes from
+    private var statsOn = false
+    private val statsBase = HashMap<String, IntArray>()
+    private val stats = object : Runnable {
+        override fun run() {
+            if (!statsOn) return
+            val build = Updater.currentBuild(this@MainActivity)
+            showToast("Build $build\n" + tiles.values.joinToString("\n") { t ->
+                val v = t.video
+                val now = intArrayOf(v.framesIn, v.framesShown)
+                val old = statsBase.put(t.id, now) ?: now
+                "${t.name}: received ${now[0] - old[0]}/s, shown ${now[1] - old[1]}/s, waiting ${v.waiting}\n${v.info}"
+            })
+            ui.postDelayed(this, 1000)
+        }
     }
 
     private fun showToast(text: String) {
@@ -369,6 +399,14 @@ class MainActivity : AppCompatActivity(), AirPlayServer.Listener, SenderServer.L
         try {
             val wifi = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
             multicastLock = wifi.createMulticastLock("airmirror").apply {
+                setReferenceCounted(false)
+                acquire()
+            }
+            // stop the TV's Wi-Fi from napping between packets (makes the picture stutter)
+            @Suppress("DEPRECATION")
+            val mode = if (Build.VERSION.SDK_INT >= 29) WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+            else WifiManager.WIFI_MODE_FULL_HIGH_PERF
+            wifiLock = wifi.createWifiLock(mode, "airmirror").apply {
                 setReferenceCounted(false)
                 acquire()
             }

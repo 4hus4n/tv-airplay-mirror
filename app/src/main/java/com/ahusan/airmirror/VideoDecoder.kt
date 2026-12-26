@@ -28,6 +28,7 @@ class VideoDecoder(private val callback: Callback) {
     @Volatile private var surface: Surface? = null
     @Volatile private var running = false
     @Volatile private var flushRequested = false
+    @Volatile private var surfaceChanged = false
     private var thread: Thread? = null
 
     private var codec: MediaCodec? = null
@@ -37,6 +38,16 @@ class VideoDecoder(private val callback: Callback) {
     private var waitForKeyFrame = true
     private var firstFrameSent = false
     private var lastShownMs = 0L
+
+    /** Counters for the on-screen statistics (press OK on the remote while mirroring). */
+    @Volatile var framesIn = 0
+        private set
+    @Volatile var framesShown = 0
+        private set
+    @Volatile var info = ""
+        private set
+    val waiting get() = queue.size
+
     private var maxWidth = 1920
     private var maxHeight = 1080
 
@@ -61,9 +72,7 @@ class VideoDecoder(private val callback: Callback) {
         synchronized(lock) {
             surface = s
         }
-        // codec must be rebuilt for the new surface; replay the last keyframe
-        flushRequested = true
-        lastKeyPacket?.let { if (s != null) queue.offer(it) }
+        surfaceChanged = true
     }
 
     fun setSourceSize(w: Int, h: Int) {
@@ -85,6 +94,7 @@ class VideoDecoder(private val callback: Callback) {
     fun push(data: ByteArray, ptsUs: Long) {
         if (!running) return
         queue.offer(Packet(data, ptsUs))
+        framesIn++
         if (queue.size > 600) {   // decoder is stuck: start again from the next keyframe
             queue.clear()
             waitForKeyFrame = true
@@ -116,6 +126,14 @@ class VideoDecoder(private val callback: Callback) {
                     flushRequested = false
                     releaseCodec()
                 }
+                if (surfaceChanged) {
+                    surfaceChanged = false
+                    applySurface()
+                }
+                if (surface == null) {   // view not ready yet: keep the frames, the first one matters
+                    Thread.sleep(5)
+                    continue
+                }
                 skipToNewestKey()
                 val pkt = queue.poll(5, TimeUnit.MILLISECONDS)
                 if (flushRequested) {   // came in while waiting: rebuild before using this packet, not after
@@ -134,8 +152,26 @@ class VideoDecoder(private val callback: Callback) {
         }
     }
 
+    /** Moves the running decoder to the new view; rebuilds it from the last keyframe if that fails. */
+    private fun applySurface() {
+        val s = surface
+        val c = codec
+        if (s == null) { releaseCodec(); return }
+        if (c != null) {
+            try {
+                c.setOutputSurface(s)
+                return
+            } catch (e: Exception) {
+                Log.w(TAG, "could not switch view, restarting decoder", e)
+                releaseCodec()
+            }
+        }
+        lastKeyPacket?.let { handlePacket(it) }
+    }
+
     private fun handlePacket(pkt: Packet) {
-        val nals = splitNals(pkt.data)
+        val nals = if (pkt.key) splitNals(pkt.data) else emptyList()
+        var data = pkt.data
         var sps: ByteArray? = null
         var pps: ByteArray? = null
         var isKey = false
@@ -147,7 +183,16 @@ class VideoDecoder(private val callback: Callback) {
                 5 -> isKey = true
             }
         }
-        if (sps != null) isKey = true
+        if (sps != null) {
+            isKey = true
+            val fast = SpsPatch.lowDelay(sps)
+            if (fast !== sps) {
+                val o = java.io.ByteArrayOutputStream(data.size + 16)
+                for (n in nals) { o.write(START); o.write(if (n === sps) fast else n) }
+                data = o.toByteArray()
+                sps = fast
+            }
+        }
         if (isKey) {
             lastKeyPacket = pkt
             waitForKeyFrame = false
@@ -163,20 +208,20 @@ class VideoDecoder(private val callback: Callback) {
         // wait for a free input buffer, emptying finished frames meanwhile (never drop the frame)
         var index = c.dequeueInputBuffer(5_000)
         while (index < 0) {
-            if (!running || flushRequested) return
+            if (!running || flushRequested || surface == null) return
             drain(drainInfo)
             index = c.dequeueInputBuffer(5_000)
         }
         val buf: ByteBuffer = c.getInputBuffer(index) ?: return
         buf.clear()
-        if (pkt.data.size > buf.capacity()) {
-            Log.w(TAG, "frame too large (${pkt.data.size}), skipping")
+        if (data.size > buf.capacity()) {
+            Log.w(TAG, "frame too large (${data.size}), skipping")
             c.queueInputBuffer(index, 0, 0, pkt.ptsUs, 0)
             return
         }
-        buf.put(pkt.data)
+        buf.put(data)
         val flags = if (isKey) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
-        c.queueInputBuffer(index, 0, pkt.data.size, pkt.ptsUs, flags)
+        c.queueInputBuffer(index, 0, data.size, pkt.ptsUs, flags)
     }
 
     /**
@@ -200,10 +245,13 @@ class VideoDecoder(private val callback: Callback) {
         }
         if (ready < 0) return
         val now = SystemClock.elapsedRealtime()
-        val show = queue.size <= BEHIND || now - lastShownMs >= 100
+        val waiting = queue.size
+        // a little behind: about 25 pictures a second still looks smooth; far behind: catch up fast
+        val show = waiting <= BEHIND || now - lastShownMs >= (if (waiting <= FAR_BEHIND) 38 else 100)
         c.releaseOutputBuffer(ready, show)
         if (show) {
             lastShownMs = now
+            framesShown++
             if (!firstFrameSent) {
                 firstFrameSent = true
                 callback.onFirstFrame()
@@ -219,6 +267,7 @@ class VideoDecoder(private val callback: Callback) {
             h = f.getInteger("crop-bottom") - f.getInteger("crop-top") + 1
         }
         Log.i(TAG, "video size ${w}x$h")
+        this.info = "${w}x$h ${codec?.name}"
         callback.onVideoSizeChanged(w, h)
     }
 
@@ -271,6 +320,7 @@ class VideoDecoder(private val callback: Callback) {
         private const val TAG = "VideoDecoder"
         /** More frames than this waiting = running late, stop drawing every one. */
         private const val BEHIND = 3
+        private const val FAR_BEHIND = 20
         /** More than this = jump to the newest keyframe. */
         private const val MAX_WAITING = 12
         private val START = byteArrayOf(0, 0, 0, 1)

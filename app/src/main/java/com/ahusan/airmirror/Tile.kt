@@ -5,6 +5,8 @@ import android.graphics.drawable.GradientDrawable
 import android.view.Gravity
 import android.graphics.SurfaceTexture
 import android.view.Surface
+import android.view.SurfaceHolder
+import android.view.SurfaceView
 import android.view.TextureView
 import android.view.View
 import android.widget.FrameLayout
@@ -46,30 +48,14 @@ class Tile(val id: String, @Volatile var name: String, private val events: Event
     }
 
     /** UI thread. */
-    fun createView(parent: StageLayout): View {
+    fun createView(parent: StageLayout, alone: Boolean): View {
         val ctx = parent.context
         val d = ctx.resources.displayMetrics.density
         val frame = FrameLayout(ctx)
         frame.setBackgroundColor(Color.BLACK)
         frame.tag = this
-        // TextureView (GPU composited): TVs often have only one hardware video plane,
-        // so two SurfaceViews side by side can show nothing (plain blue screen).
-        val sv = TextureView(ctx)
-        sv.surfaceTextureListener = object : TextureView.SurfaceTextureListener {
-            private var surface: Surface? = null
-            override fun onSurfaceTextureAvailable(st: SurfaceTexture, width: Int, height: Int) {
-                surface = Surface(st).also { video.setSurface(it) }
-            }
-            override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, width: Int, height: Int) {}
-            override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
-                video.setSurface(null)
-                surface?.release()
-                surface = null
-                return true
-            }
-            override fun onSurfaceTextureUpdated(st: SurfaceTexture) {}
-        }
-        frame.addView(sv, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
+        view = frame
+        if (alone) addDirectView(frame) else addSharedView(frame)
         val tv = TextView(ctx).apply {
             text = name
             setTextColor(Color.WHITE)
@@ -83,8 +69,65 @@ class Tile(val id: String, @Volatile var name: String, private val events: Event
         frame.addView(tv, FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT,
             Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply { topMargin = (10 * d).toInt() })
         label = tv
-        view = frame
         return frame
+    }
+
+    private var direct: SurfaceView? = null
+    private var shared = false
+    /** The surface the decoder draws on now (UI thread). */
+    private var current: Surface? = null
+
+    private fun match() = FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT)
+
+    private fun show(s: Surface) { current = s; video.setSurface(s) }
+
+    private fun gone(s: Surface?) { if (s != null && current === s) { current = null; video.setSurface(null) } }
+
+    /** One device: the decoder draws straight on the TV's video plane. Smoothest and fastest. */
+    private fun addDirectView(frame: FrameLayout) {
+        val v = SurfaceView(frame.context)
+        v.holder.addCallback(object : SurfaceHolder.Callback {
+            private var mine: Surface? = null
+            override fun surfaceCreated(h: SurfaceHolder) { if (!shared) { mine = h.surface; show(h.surface) } }
+            override fun surfaceChanged(h: SurfaceHolder, format: Int, width: Int, height: Int) {}
+            override fun surfaceDestroyed(h: SurfaceHolder) = gone(mine)
+        })
+        direct = v
+        frame.addView(v, 0, match())
+    }
+
+    /**
+     * Several devices: drawn through the GPU. TVs often have only one video plane, so two
+     * SurfaceViews side by side can show nothing (plain blue screen).
+     */
+    private fun addSharedView(frame: FrameLayout) {
+        shared = true
+        val v = TextureView(frame.context)
+        v.surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+            private var mine: Surface? = null
+            override fun onSurfaceTextureAvailable(st: SurfaceTexture, width: Int, height: Int) {
+                mine = Surface(st).also { show(it) }
+                // drop the direct view once the decoder has moved over
+                val old = direct ?: return
+                direct = null
+                frame.postDelayed({ frame.removeView(old) }, 500)
+            }
+            override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, width: Int, height: Int) {}
+            override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
+                gone(mine)
+                mine?.release()
+                mine = null
+                return true
+            }
+            override fun onSurfaceTextureUpdated(st: SurfaceTexture) {}
+        }
+        frame.addView(v, if (direct != null) 1 else 0, match())
+    }
+
+    /** UI thread. A second device joined: free the TV's single video plane. */
+    fun makeShared() {
+        val f = view ?: return
+        if (!shared) addSharedView(f)
     }
 
     private val hideLabel = Runnable { label?.animate()?.alpha(0f)?.setDuration(600)?.start() }
