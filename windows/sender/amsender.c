@@ -29,6 +29,13 @@ static GMainLoop *g_loop;
 static volatile LONG g_exit_code = 0;
 static int g_width = 1920, g_height = 1080;
 
+/* picture quality follows the Wi-Fi: see adapt_bitrate() */
+#define MAX_KBPS 8000
+#define MIN_KBPS 1500
+static volatile LONG g_blocked_ms = 0;   /* time spent waiting for the network */
+static GstElement *g_venc;
+static int g_kbps = MAX_KBPS;
+
 static void logf_(const char *fmt, ...) {
     va_list ap;
     va_start(ap, fmt);
@@ -93,7 +100,7 @@ static int connect_tv(const char *host, const char *port) {
     ioctlsocket(s, FIONBIO, &nb);
     int one = 1;
     setsockopt(s, IPPROTO_TCP, TCP_NODELAY, (const char *) &one, sizeof(one));
-    int sndbuf = 1024 * 1024;
+    int sndbuf = 128 * 1024;   /* small on purpose: everything waiting in here is delay on the TV */
     setsockopt(s, SOL_SOCKET, SO_SNDBUF, (const char *) &sndbuf, sizeof(sndbuf));
     DWORD to = 10000;
     setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, (const char *) &to, sizeof(to));
@@ -112,7 +119,9 @@ static GstFlowReturn on_sample(GstAppSink *sink, gpointer user) {
     if (b && gst_buffer_map(b, &m, GST_MAP_READ)) {
         GstClockTime pts = GST_BUFFER_PTS(b);
         uint64_t us = GST_CLOCK_TIME_IS_VALID(pts) ? pts / 1000 : 0;
+        ULONGLONG t0 = GetTickCount64();
         int r = send_packet(type, m.data, (uint32_t) m.size, us);
+        if (type == 2) InterlockedExchangeAdd(&g_blocked_ms, (LONG) (GetTickCount64() - t0));
         gst_buffer_unmap(b, &m);
         gst_sample_unref(s);
         return r == 0 ? GST_FLOW_OK : GST_FLOW_ERROR;
@@ -132,9 +141,9 @@ static void hook_sink(GstElement *pipeline, const char *name, int type) {
 
 /* H.264 encoders, best first; each emits byte-stream AUs with SPS/PPS on every keyframe */
 static const char *ENCODERS[] = {
-    "x264enc tune=zerolatency speed-preset=ultrafast bitrate=8000 key-int-max=60 bframes=0",
-    "mfh264enc low-latency=true bitrate=8000 gop-size=60 bframes=0",
-    "openh264enc bitrate=8000000 gop-size=60 complexity=low",
+    "x264enc name=venc tune=zerolatency speed-preset=ultrafast bitrate=8000 vbv-buf-capacity=300 key-int-max=60 bframes=0",
+    "mfh264enc name=venc low-latency=true bitrate=8000 gop-size=60 bframes=0",
+    "openh264enc name=venc bitrate=8000000 gop-size=60 complexity=low",
 };
 #define TAIL " ! h264parse config-interval=-1 ! video/x-h264,stream-format=byte-stream,alignment=au ! " \
              "appsink name=vsink sync=false max-buffers=30 drop=true"
@@ -243,6 +252,34 @@ static gboolean keepalive(gpointer d) {
     return G_SOURCE_CONTINUE;
 }
 
+/* Every second: if sending had to wait for the network, lower the bitrate so frames
+ * go out on time; when it has been clear for a while, raise it again. */
+static gboolean adapt_bitrate(gpointer d) {
+    static int clear_seconds = 0;
+    (void) d;
+    LONG blocked = InterlockedExchange(&g_blocked_ms, 0);
+    int k = g_kbps;
+    if (blocked > 300) {
+        clear_seconds = 0;
+        k = k * 7 / 10;
+        if (k < MIN_KBPS) k = MIN_KBPS;
+    } else if (blocked > 100) {
+        clear_seconds = 0;
+    } else if (++clear_seconds >= 8) {
+        clear_seconds = 0;
+        k = k * 115 / 100;
+        if (k > MAX_KBPS) k = MAX_KBPS;
+    }
+    if (k != g_kbps && g_venc) {
+        GstElementFactory *f = gst_element_get_factory(g_venc);
+        gboolean bits = f && !strcmp(GST_OBJECT_NAME(f), "openh264enc");   /* others use kbit/s */
+        g_object_set(g_venc, "bitrate", (guint) (bits ? k * 1000 : k), NULL);
+        logf_("network waited %ld ms, bitrate %d -> %d kbit/s", (long) blocked, g_kbps, k);
+        g_kbps = k;
+    }
+    return G_SOURCE_CONTINUE;
+}
+
 /* exits when the TV closes the connection */
 static DWORD WINAPI reader(LPVOID p) {
     (void) p;
@@ -309,6 +346,7 @@ int main(int argc, char **argv) {
     GstElement *video = start_video(TRUE);
     if (!video) { logf_("screen capture failed"); return 4; }
     hook_sink(video, "vsink", 2);
+    g_venc = gst_bin_get_by_name(GST_BIN(video), "venc");
     GstBus *vb = gst_element_get_bus(video);
     gst_bus_add_watch(vb, bus_cb, "video");
     gst_object_unref(vb);
@@ -325,9 +363,11 @@ int main(int argc, char **argv) {
 
     CreateThread(NULL, 0, reader, NULL, 0, NULL);
     g_timeout_add_seconds(2, keepalive, NULL);
+    g_timeout_add_seconds(1, adapt_bitrate, NULL);
     g_main_loop_run(g_loop);
 
     if (audio) { gst_element_set_state(audio, GST_STATE_NULL); gst_object_unref(audio); }
+    if (g_venc) gst_object_unref(g_venc);
     gst_element_set_state(video, GST_STATE_NULL);
     gst_object_unref(video);
     closesocket(g_sock);

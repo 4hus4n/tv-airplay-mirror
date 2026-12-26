@@ -3,6 +3,7 @@ package com.ahusan.airmirror
 import android.media.MediaCodec
 import android.media.MediaFormat
 import android.os.Build
+import android.os.SystemClock
 import android.util.Log
 import android.view.Surface
 import java.nio.ByteBuffer
@@ -35,6 +36,7 @@ class VideoDecoder(private val callback: Callback) {
     private var lastKeyPacket: Packet? = null
     private var waitForKeyFrame = true
     private var firstFrameSent = false
+    private var lastShownMs = 0L
     private var maxWidth = 1920
     private var maxHeight = 1080
 
@@ -82,19 +84,25 @@ class VideoDecoder(private val callback: Callback) {
 
     fun push(data: ByteArray, ptsUs: Long) {
         if (!running) return
-        val pkt = Packet(data, ptsUs)
-        queue.offer(pkt)
-        // Falling behind: skip ahead to the newest keyframe if there is one. Never drop
-        // ordinary frames on their own: iPhones send keyframes rarely, so a gap would
-        // freeze the picture until the next one.
-        if (queue.size > 45) {
-            val newestKey = queue.lastOrNull { it.key }
-            if (newestKey != null && newestKey !== queue.peek()) {
-                while (queue.peek() !== newestKey && queue.isNotEmpty()) queue.poll()
-            } else if (queue.size > 600) {
-                queue.clear()
-                waitForKeyFrame = true
-            }
+        queue.offer(Packet(data, ptsUs))
+        if (queue.size > 600) {   // decoder is stuck: start again from the next keyframe
+            queue.clear()
+            waitForKeyFrame = true
+        }
+    }
+
+    /**
+     * Decoder thread. When behind, jump to the newest waiting keyframe if there is one.
+     * Ordinary frames are never dropped on their own: iPhones send keyframes rarely, so a
+     * gap would freeze the picture until the next one.
+     */
+    private fun skipToNewestKey() {
+        if (queue.size <= MAX_WAITING) return
+        val key = queue.lastOrNull { it.key } ?: return
+        while (true) {
+            val head = queue.peek() ?: return
+            if (head === key) return
+            queue.poll()
         }
     }
 
@@ -108,7 +116,12 @@ class VideoDecoder(private val callback: Callback) {
                     flushRequested = false
                     releaseCodec()
                 }
-                val pkt = queue.poll(10, TimeUnit.MILLISECONDS)
+                skipToNewestKey()
+                val pkt = queue.poll(5, TimeUnit.MILLISECONDS)
+                if (flushRequested) {   // came in while waiting: rebuild before using this packet, not after
+                    flushRequested = false
+                    releaseCodec()
+                }
                 if (pkt != null) handlePacket(pkt)
                 drain(info)
             } catch (e: InterruptedException) {
@@ -166,20 +179,34 @@ class VideoDecoder(private val callback: Callback) {
         c.queueInputBuffer(index, 0, pkt.data.size, pkt.ptsUs, flags)
     }
 
+    /**
+     * Shows only the newest finished frame. While behind, frames are still decoded (so the
+     * picture stays correct) but most are not drawn: drawing is limited by the TV's refresh,
+     * decoding is not, and that lets the picture catch up with the device.
+     */
     private fun drain(info: MediaCodec.BufferInfo) {
         val c = codec ?: return
+        var ready = -1
         while (true) {
             val out = c.dequeueOutputBuffer(info, 0)
-            when {
-                out >= 0 -> {
-                    c.releaseOutputBuffer(out, true)
-                    if (!firstFrameSent) {
-                        firstFrameSent = true
-                        callback.onFirstFrame()
-                    }
-                }
-                out == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> reportFormat(c.outputFormat)
-                else -> return
+            if (out >= 0) {
+                if (ready >= 0) c.releaseOutputBuffer(ready, false)
+                ready = out
+            } else if (out == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                reportFormat(c.outputFormat)
+            } else if (out == MediaCodec.INFO_TRY_AGAIN_LATER) {
+                break
+            }
+        }
+        if (ready < 0) return
+        val now = SystemClock.elapsedRealtime()
+        val show = queue.size <= BEHIND || now - lastShownMs >= 100
+        c.releaseOutputBuffer(ready, show)
+        if (show) {
+            lastShownMs = now
+            if (!firstFrameSent) {
+                firstFrameSent = true
+                callback.onFirstFrame()
             }
         }
     }
@@ -205,6 +232,12 @@ class VideoDecoder(private val callback: Callback) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             format.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
         }
+        format.setInteger(MediaFormat.KEY_OPERATING_RATE, 60)
+        // same thing on older TVs, by chip maker; unknown keys are ignored
+        format.setInteger("vdec-lowlatency", 1)                              // MediaTek
+        format.setInteger("vendor.low-latency.enable", 1)                    // Amlogic
+        format.setInteger("vendor.rtc-ext-dec-low-latency.enable", 1)        // Exynos
+        format.setInteger("vendor.qti-ext-dec-low-latency.enable", 1)        // Qualcomm
         val c = MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
         try {
             c.configure(format, s, null, 0)
@@ -236,6 +269,10 @@ class VideoDecoder(private val callback: Callback) {
 
     companion object {
         private const val TAG = "VideoDecoder"
+        /** More frames than this waiting = running late, stop drawing every one. */
+        private const val BEHIND = 3
+        /** More than this = jump to the newest keyframe. */
+        private const val MAX_WAITING = 12
         private val START = byteArrayOf(0, 0, 0, 1)
 
         /** True if the access unit starts with an SPS or IDR slice (checks only the first bytes). */

@@ -62,7 +62,8 @@ class AudioPlayer {
     fun push(data: ByteArray, ct: Int) {
         if (!running) return
         if (ct != 0 && ct != pendingCt) pendingCt = ct
-        if (queue.size > 100) queue.clear()   // fell behind: drop stale audio
+        // fell behind: drop the oldest sound so it stays in time with the picture
+        if (queue.size > 30) while (queue.size > 6) queue.poll()
         queue.offer(data)
     }
 
