@@ -9,6 +9,9 @@ Mirror your iPhone or iPad screen (with sound) to this PC or laptop.
 3. The iPhone screen opens full screen on the PC. Alt+Enter switches between full screen and a window.
    Stop mirroring on the iPhone to close it.
 
+Show this PC on a TV: right-click the tray icon > Show this PC on TV > pick the TV
+(AirMirror must be open on the TV). The PC screen and sound play on the TV.
+
 Right-click the tray icon for: Check for updates, Change name, Start with Windows, Restart, Fix firewall, Show log, Quit.
 
 If the iPhone can't see the PC:

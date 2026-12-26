@@ -6,10 +6,13 @@
  * stops, and offers: Change name, Start with Windows, Show log, Restart, Quit.
  * Also runs bin\amreceiver.exe (Android phones via the AirMirror Sender app)
  * and checks GitHub Releases for updates.
+ * "Show this PC on TV" runs bin\amsender.exe to stream this screen to an AirMirror TV.
  */
 #define WIN32_LEAN_AND_MEAN
 #define UNICODE
 #define _UNICODE
+#include <winsock2.h>
+#include <ws2tcpip.h>
 #include <windows.h>
 #include <shellapi.h>
 #include <shlobj.h>
@@ -36,6 +39,11 @@
 #define WM_UPDATE_NONE   (WM_APP + 4)
 #define WM_UPDATE_READY  (WM_APP + 5)
 #define WM_UPDATE_FAILED (WM_APP + 6)
+#define WM_CAST_ENDED    (WM_APP + 7)
+#define IDM_CAST_STOP    190
+#define IDM_CAST_IP      191
+#define IDM_CAST_BASE    200   /* 200..215: TVs found on the network */
+#define MAX_TVS          16
 
 static const wchar_t *VERSION_URL = L"https://github.com/4hus4n/tv-airplay-mirror/releases/download/pc/pc-version.txt";
 static const wchar_t *SETUP_URL = L"https://github.com/4hus4n/tv-airplay-mirror/releases/download/pc/AirMirror-PC-Setup.exe";
@@ -59,6 +67,17 @@ static volatile LONG g_android_stop = 0;
 static int g_update_build = 0;         /* newer build found on GitHub, 0 = none */
 static volatile LONG g_update_busy = 0;
 static wchar_t g_setup_path[MAX_PATH];
+
+/* "Show this PC on TV" */
+typedef struct { wchar_t name[128]; char ip[64]; int port; int is_pc; DWORD seen; } tv_t;
+static tv_t g_tvs[MAX_TVS];
+static int g_ntv = 0;
+static tv_t g_menu_tvs[MAX_TVS];        /* snapshot shown in the open menu */
+static int g_menu_ntv = 0;
+static CRITICAL_SECTION g_tv_lock;
+static HANDLE g_cast;                   /* bin\amsender.exe while casting */
+static wchar_t g_cast_name[128];
+static volatile LONG g_cast_stopping = 0;
 static DWORD g_last_start = 0;
 
 /* ------------------------------------------------------------ helpers */
@@ -420,6 +439,179 @@ static void fix_firewall(void) {
     ShellExecuteW(NULL, L"runas", L"cmd.exe", args, NULL, SW_HIDE);
 }
 
+/* ------------------------------------------------------------ Show this PC on TV */
+
+static int is_local_ip(const char *ip) {
+    char host[256];
+    if (!strcmp(ip, "127.0.0.1")) return 1;
+    if (gethostname(host, sizeof(host)) != 0) return 0;
+    struct addrinfo hints = {0}, *res = NULL;
+    hints.ai_family = AF_INET;
+    if (getaddrinfo(host, NULL, &hints, &res) != 0) return 0;
+    int found = 0;
+    for (struct addrinfo *a = res; a && !found; a = a->ai_next) {
+        char s[64];
+        inet_ntop(AF_INET, &((struct sockaddr_in *) a->ai_addr)->sin_addr, s, sizeof(s));
+        if (!strcmp(s, ip)) found = 1;
+    }
+    freeaddrinfo(res);
+    return found;
+}
+
+/* broadcasts AIRMIRROR_DISCOVER every few seconds and remembers who answers */
+static DWORD WINAPI discovery_thread(LPVOID p) {
+    (void) p;
+    WSADATA wsa;
+    WSAStartup(MAKEWORD(2, 2), &wsa);
+    SOCKET s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (s == INVALID_SOCKET) return 0;
+    BOOL on = TRUE;
+    setsockopt(s, SOL_SOCKET, SO_BROADCAST, (const char *) &on, sizeof(on));
+    DWORD to = 500;
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (const char *) &to, sizeof(to));
+    struct sockaddr_in bc = {0};
+    bc.sin_family = AF_INET;
+    bc.sin_port = htons(47101);
+    bc.sin_addr.s_addr = htonl(INADDR_BROADCAST);
+    const char *msg = "AIRMIRROR_DISCOVER";
+    DWORD last = 0;
+    char buf[512];
+    while (!g_quitting) {
+        if (GetTickCount() - last > 3000) {
+            sendto(s, msg, (int) strlen(msg), 0, (struct sockaddr *) &bc, sizeof(bc));
+            last = GetTickCount();
+        }
+        struct sockaddr_in from;
+        int fl = sizeof(from);
+        int n = recvfrom(s, buf, sizeof(buf) - 1, 0, (struct sockaddr *) &from, &fl);
+        if (n <= 0) continue;
+        buf[n] = 0;
+        /* AIRMIRROR|name|port|kind */
+        if (strncmp(buf, "AIRMIRROR|", 10) != 0) continue;
+        char *name = buf + 10, *bar = strchr(name, '|');
+        if (!bar) continue;
+        *bar = 0;
+        int port = atoi(bar + 1);
+        char *kind = strchr(bar + 1, '|');
+        char ip[64];
+        inet_ntop(AF_INET, &from.sin_addr, ip, sizeof(ip));
+        if (port <= 0 || is_local_ip(ip)) continue;
+        EnterCriticalSection(&g_tv_lock);
+        int i;
+        for (i = 0; i < g_ntv; i++) if (!strcmp(g_tvs[i].ip, ip) && g_tvs[i].port == port) break;
+        if (i == g_ntv && g_ntv < MAX_TVS) g_ntv++;
+        if (i < MAX_TVS) {
+            MultiByteToWideChar(CP_UTF8, 0, name, -1, g_tvs[i].name, 127);
+            strncpy(g_tvs[i].ip, ip, sizeof(g_tvs[i].ip) - 1);
+            g_tvs[i].port = port;
+            g_tvs[i].is_pc = kind && !strncmp(kind + 1, "pc", 2);
+            g_tvs[i].seen = GetTickCount();
+        }
+        LeaveCriticalSection(&g_tv_lock);
+    }
+    closesocket(s);
+    return 0;
+}
+
+static DWORD WINAPI cast_watch(LPVOID p) {
+    HANDLE h = (HANDLE) p;
+    WaitForSingleObject(h, INFINITE);
+    DWORD code = 0;
+    GetExitCodeProcess(h, &code);
+    PostMessageW(g_hwnd, WM_CAST_ENDED, (WPARAM) code, (LPARAM) h);
+    return 0;
+}
+
+static void stop_cast(void) {
+    if (g_cast) {
+        InterlockedExchange(&g_cast_stopping, 1);
+        TerminateProcess(g_cast, 0);
+        WaitForSingleObject(g_cast, 3000);
+    }
+}
+
+static void start_cast(const char *ip, int port, const wchar_t *tvname) {
+    stop_cast();
+    wchar_t bin[MAX_PATH], exe[MAX_PATH], logfile[MAX_PATH];
+    path_join(bin, MAX_PATH, g_dir, L"bin");
+    path_join(exe, MAX_PATH, bin, L"amsender.exe");
+    path_join(logfile, MAX_PATH, g_data, L"cast-log.txt");
+    if (GetFileAttributesW(exe) == INVALID_FILE_ATTRIBUTES) {
+        balloon(APP, L"bin\\amsender.exe is missing. Please reinstall AirMirror.");
+        return;
+    }
+    static wchar_t cmd[1024];
+    _snwprintf(cmd, 1024, L"\"%s\" --host %S --port %d --name \"%s\"", exe, ip, port, g_name);
+    SECURITY_ATTRIBUTES sa = { sizeof(sa), NULL, TRUE };
+    HANDLE log = CreateFileW(logfile, GENERIC_WRITE, FILE_SHARE_READ, &sa, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    STARTUPINFOW si;
+    PROCESS_INFORMATION pi;
+    ZeroMemory(&si, sizeof(si));
+    si.cb = sizeof(si);
+    if (log != INVALID_HANDLE_VALUE) {
+        si.dwFlags = STARTF_USESTDHANDLES;
+        si.hStdOutput = log;
+        si.hStdError = log;
+    }
+    ZeroMemory(&pi, sizeof(pi));
+    BOOL ok = CreateProcessW(NULL, cmd, NULL, NULL, TRUE, CREATE_NO_WINDOW | CREATE_SUSPENDED, NULL, bin, &si, &pi);
+    if (log != INVALID_HANDLE_VALUE) CloseHandle(log);
+    if (!ok) { balloon(APP, L"Could not start screen sharing."); return; }
+    if (g_job) AssignProcessToJobObject(g_job, pi.hProcess);
+    ResumeThread(pi.hThread);
+    CloseHandle(pi.hThread);
+    g_cast = pi.hProcess;
+    InterlockedExchange(&g_cast_stopping, 0);
+    wcsncpy(g_cast_name, tvname, 127);
+    g_cast_name[127] = 0;
+    HANDLE t = CreateThread(NULL, 0, cast_watch, g_cast, 0, NULL);
+    if (t) CloseHandle(t);
+    wchar_t msg[200];
+    _snwprintf(msg, 200, L"Showing this PC on \"%s\". Right-click the tray icon to stop.", g_cast_name);
+    balloon(APP, msg);
+}
+
+/* the user types the TV's IP address into Notepad (shown on the AirMirror TV screen) */
+static void cast_to_ip(void) {
+    wchar_t file[MAX_PATH];
+    path_join(file, MAX_PATH, g_data, L"tv-ip.txt");
+    if (GetFileAttributesW(file) == INVALID_FILE_ATTRIBUTES) {
+        FILE *f = _wfopen(file, L"wb");
+        if (f) { fputs("192.168.1.", f); fclose(f); }
+    }
+    MessageBoxW(NULL,
+                L"Notepad will open. Type the TV's IP address\n(it is shown on the AirMirror screen on the TV),\n"
+                L"then save (Ctrl+S) and close Notepad.",
+                APP, MB_ICONINFORMATION);
+    SHELLEXECUTEINFOW sei = { sizeof(sei) };
+    sei.fMask = SEE_MASK_NOCLOSEPROCESS;
+    sei.lpVerb = L"open";
+    sei.lpFile = L"notepad.exe";
+    sei.lpParameters = file;
+    sei.nShow = SW_SHOWNORMAL;
+    if (ShellExecuteExW(&sei) && sei.hProcess) {
+        WaitForSingleObject(sei.hProcess, INFINITE);
+        CloseHandle(sei.hProcess);
+    }
+    char ip[64] = {0};
+    FILE *f = _wfopen(file, L"rb");
+    if (f) {
+        if (fgets(ip, sizeof(ip), f)) {
+            char *e = ip + strlen(ip);
+            while (e > ip && (e[-1] == '\r' || e[-1] == '\n' || e[-1] == ' ')) *--e = 0;
+        }
+        fclose(f);
+    }
+    struct in_addr a;
+    if (inet_pton(AF_INET, ip, &a) != 1) {
+        balloon(APP, L"That doesn't look like an IP address (example: 192.168.1.20).");
+        return;
+    }
+    wchar_t wip[64];
+    MultiByteToWideChar(CP_UTF8, 0, ip, -1, wip, 64);
+    start_cast(ip, 47100, wip);
+}
+
 static void show_menu(HWND hwnd) {
     POINT pt;
     GetCursorPos(&pt);
@@ -427,6 +619,31 @@ static void show_menu(HWND hwnd) {
     wchar_t status[160];
     _snwprintf(status, 160, L"Ready as \"%s\"", g_name);
     AppendMenuW(m, MF_STRING | MF_GRAYED, IDM_STATUS, status);
+    AppendMenuW(m, MF_SEPARATOR, 0, NULL);
+
+    /* Show this PC on TV */
+    if (g_cast) {
+        wchar_t stop[200];
+        _snwprintf(stop, 200, L"Stop showing this PC on \"%s\"", g_cast_name);
+        AppendMenuW(m, MF_STRING | MF_DEFAULT, IDM_CAST_STOP, stop);
+    } else {
+        HMENU sub = CreatePopupMenu();
+        EnterCriticalSection(&g_tv_lock);
+        g_menu_ntv = 0;
+        for (int i = 0; i < g_ntv; i++) {
+            if (GetTickCount() - g_tvs[i].seen < 12000) g_menu_tvs[g_menu_ntv++] = g_tvs[i];
+        }
+        LeaveCriticalSection(&g_tv_lock);
+        for (int i = 0; i < g_menu_ntv; i++) {
+            wchar_t item[160];
+            _snwprintf(item, 160, L"%s%s", g_menu_tvs[i].name, g_menu_tvs[i].is_pc ? L"  (PC)" : L"");
+            AppendMenuW(sub, MF_STRING, IDM_CAST_BASE + i, item);
+        }
+        if (!g_menu_ntv) AppendMenuW(sub, MF_STRING | MF_GRAYED, 0, L"Searching... open AirMirror on the TV");
+        AppendMenuW(sub, MF_SEPARATOR, 0, NULL);
+        AppendMenuW(sub, MF_STRING, IDM_CAST_IP, L"Enter TV IP address...");
+        AppendMenuW(m, MF_POPUP, (UINT_PTR) sub, L"Show this PC on TV");
+    }
     AppendMenuW(m, MF_SEPARATOR, 0, NULL);
     AppendMenuW(m, MF_STRING, IDM_RENAME, L"Change name...");
     AppendMenuW(m, MF_STRING | (autostart_enabled() ? MF_CHECKED : 0), IDM_AUTOSTART, L"Start with Windows");
@@ -459,6 +676,12 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case IDM_LOG: open_log(); break;
         case IDM_UPDATE: if (g_update_build) install_update(); else check_updates(FALSE); break;
         case IDM_QUIT: DestroyWindow(hwnd); break;
+        case IDM_CAST_STOP: stop_cast(); break;
+        case IDM_CAST_IP: cast_to_ip(); break;
+        default: {
+            int i = LOWORD(wp) - IDM_CAST_BASE;
+            if (i >= 0 && i < g_menu_ntv) start_cast(g_menu_tvs[i].ip, g_menu_tvs[i].port, g_menu_tvs[i].name);
+        }
         }
         return 0;
     case WM_CHILD_EXITED: {
@@ -503,8 +726,23 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_TIMER:
         if (wp == 1) { KillTimer(hwnd, 1); check_updates(TRUE); }
         return 0;
+    case WM_CAST_ENDED: {
+        HANDLE h = (HANDLE) lp;
+        if (h == g_cast) {
+            g_cast = NULL;
+            wchar_t msg[220];
+            if (g_cast_stopping) _snwprintf(msg, 220, L"Stopped showing this PC on \"%s\".", g_cast_name);
+            else if (wp == 2) _snwprintf(msg, 220, L"Couldn't connect to \"%s\". Is AirMirror open on the TV?", g_cast_name);
+            else if (wp == 4) _snwprintf(msg, 220, L"Couldn't capture this PC's screen. See cast-log.txt in the log folder.");
+            else _snwprintf(msg, 220, L"Stopped showing this PC on \"%s\" (connection ended).", g_cast_name);
+            balloon(APP, msg);
+        }
+        CloseHandle(h);
+        return 0;
+    }
     case WM_DESTROY:
         InterlockedExchange(&g_quitting, 1);
+        stop_cast();
         stop_android();
         stop_receiver();
         Shell_NotifyIconW(NIM_DELETE, &g_nid);
@@ -564,6 +802,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmdline, int show) {
         Shell_NotifyIconW(NIM_DELETE, &g_nid);
         return 1;
     }
+    InitializeCriticalSection(&g_tv_lock);
+    { HANDLE dt = CreateThread(NULL, 0, discovery_thread, NULL, 0, NULL); if (dt) CloseHandle(dt); }
     start_android();
     SetTimer(g_hwnd, 1, 15000, NULL);   /* check for updates shortly after start */
     if (!quiet) {

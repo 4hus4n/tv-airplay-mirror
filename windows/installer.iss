@@ -45,11 +45,15 @@ Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=
 Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall add rule name=""AirMirror"" dir=in action=allow program=""{app}\bin\uxplay.exe"" enable=yes profile=any"; Flags: runhidden
 Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""AirMirror Android"""; Flags: runhidden
 Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall add rule name=""AirMirror Android"" dir=in action=allow program=""{app}\bin\amreceiver.exe"" enable=yes profile=any"; Flags: runhidden
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""AirMirror Tray"""; Flags: runhidden
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall add rule name=""AirMirror Tray"" dir=in action=allow program=""{app}\AirMirror.exe"" enable=yes profile=any"; Flags: runhidden
 Filename: "{app}\AirMirror.exe"; Description: "Start AirMirror now"; Flags: nowait postinstall runasoriginaluser
 
 [UninstallRun]
 Filename: "{sys}\taskkill.exe"; Parameters: "/f /im AirMirror.exe"; Flags: runhidden; RunOnceId: "KillTray"
 Filename: "{sys}\taskkill.exe"; Parameters: "/f /im uxplay.exe"; Flags: runhidden; RunOnceId: "KillReceiver"
 Filename: "{sys}\taskkill.exe"; Parameters: "/f /im amreceiver.exe"; Flags: runhidden; RunOnceId: "KillAndroid"
+Filename: "{sys}\taskkill.exe"; Parameters: "/f /im amsender.exe"; Flags: runhidden; RunOnceId: "KillSender"
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""AirMirror Tray"""; Flags: runhidden; RunOnceId: "DelFirewallTray"
 Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""AirMirror Android"""; Flags: runhidden; RunOnceId: "DelFirewallAndroid"
 Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""AirMirror"""; Flags: runhidden; RunOnceId: "DelFirewall"

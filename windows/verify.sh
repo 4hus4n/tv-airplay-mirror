@@ -39,6 +39,15 @@ else
     missing=1
 fi
 
+echo "== PC-to-TV sender self-test"
+if ( cd "$DIST/bin" && timeout 30 ./amsender.exe --selftest ) > "$ROOT/windows/work/amsender-ci.log" 2>&1; then
+    echo "ok      amsender selftest"
+else
+    echo "MISSING amsender selftest"
+    missing=1
+fi
+cat "$ROOT/windows/work/amsender-ci.log"
+
 echo "== starting uxplay.exe for 12 seconds"
 ( cd "$DIST/bin" && timeout 12 ./uxplay.exe -n "CI Check" -nh -vs d3d11videosink -key "$KEY" ) > "$ROOT/windows/work/uxplay-ci.log" 2>&1
 code=$?

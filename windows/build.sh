@@ -24,11 +24,15 @@ echo "== building tray launcher"
 windres "$ROOT/windows/launcher/airmirror.rc" -O coff -o "$WORK/airmirror_res.o" \
         --include-dir "$ROOT/windows/launcher"
 gcc -O2 -municode -mwindows -DAM_BUILD="${GITHUB_RUN_NUMBER:-0}" -o "$DIST/AirMirror.exe" "$ROOT/windows/launcher/airmirror.c" \
-    "$WORK/airmirror_res.o" -static -static-libgcc -lshell32 -ladvapi32 -luser32 -lole32 -lurlmon
+    "$WORK/airmirror_res.o" -static -static-libgcc -lshell32 -ladvapi32 -luser32 -lole32 -lurlmon -lws2_32
 
 echo "== building Android receiver"
 gcc -O2 -o "$DIST/bin/amreceiver.exe" "$ROOT/windows/receiver/amreceiver.c" \
     $(pkg-config --cflags --libs gstreamer-1.0 gstreamer-app-1.0) -lws2_32 -lshell32
+
+echo "== building PC-to-TV sender"
+gcc -O2 -o "$DIST/bin/amsender.exe" "$ROOT/windows/sender/amsender.c" \
+    $(pkg-config --cflags --libs gstreamer-1.0 gstreamer-app-1.0) -lws2_32 -lshell32 -luser32
 
 echo "== bundling GStreamer"
 cp "$PFX/bin/gst-inspect-1.0.exe" "$DIST/bin/"
@@ -38,7 +42,7 @@ PLUGINS="coreelements app typefindfunctions playback autodetect
  videoparsersbad audioparsers libav d3d11 d3d12 dxva
  videoconvertscale videoconvert videoscale videofilter imagefreeze pango
  jpeg png level audioconvert audioresample volume wasapi wasapi2 directsound
- debugutilsbad"
+ debugutilsbad x264 mediafoundation openh264 winscreencap"
 for p in $PLUGINS; do
     f="$PFX/lib/gstreamer-1.0/libgst$p.dll"
     if [ -f "$f" ]; then cp "$f" "$DIST/lib/gstreamer-1.0/"; else echo "   (plugin $p not present, skipped)"; fi
