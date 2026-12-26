@@ -3,8 +3,9 @@ package com.ahusan.airmirror
 import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
 import android.view.Gravity
-import android.view.SurfaceHolder
-import android.view.SurfaceView
+import android.graphics.SurfaceTexture
+import android.view.Surface
+import android.view.TextureView
 import android.view.View
 import android.widget.FrameLayout
 import android.widget.TextView
@@ -51,12 +52,23 @@ class Tile(val id: String, @Volatile var name: String, private val events: Event
         val frame = FrameLayout(ctx)
         frame.setBackgroundColor(Color.BLACK)
         frame.tag = this
-        val sv = SurfaceView(ctx)
-        sv.holder.addCallback(object : SurfaceHolder.Callback {
-            override fun surfaceCreated(holder: SurfaceHolder) = video.setSurface(holder.surface)
-            override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {}
-            override fun surfaceDestroyed(holder: SurfaceHolder) = video.setSurface(null)
-        })
+        // TextureView (GPU composited): TVs often have only one hardware video plane,
+        // so two SurfaceViews side by side can show nothing (plain blue screen).
+        val sv = TextureView(ctx)
+        sv.surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+            private var surface: Surface? = null
+            override fun onSurfaceTextureAvailable(st: SurfaceTexture, width: Int, height: Int) {
+                surface = Surface(st).also { video.setSurface(it) }
+            }
+            override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, width: Int, height: Int) {}
+            override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
+                video.setSurface(null)
+                surface?.release()
+                surface = null
+                return true
+            }
+            override fun onSurfaceTextureUpdated(st: SurfaceTexture) {}
+        }
         frame.addView(sv, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
         val tv = TextView(ctx).apply {
             text = name
