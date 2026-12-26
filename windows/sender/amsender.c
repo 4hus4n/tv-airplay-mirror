@@ -31,7 +31,9 @@ static int g_width = 1920, g_height = 1080;
 
 /* picture quality follows the Wi-Fi: see adapt_bitrate() */
 #define MAX_KBPS 8000
+#define SHARED_KBPS 4000   /* while another device is on the same TV */
 #define MIN_KBPS 1500
+static volatile LONG g_max_kbps = MAX_KBPS;
 static volatile LONG g_blocked_ms = 0;   /* time spent waiting for the network */
 static GstElement *g_venc;
 static int g_kbps = MAX_KBPS;
@@ -268,8 +270,8 @@ static gboolean adapt_bitrate(gpointer d) {
     } else if (++clear_seconds >= 8) {
         clear_seconds = 0;
         k = k * 115 / 100;
-        if (k > MAX_KBPS) k = MAX_KBPS;
     }
+    if (k > g_max_kbps) k = g_max_kbps;
     if (k != g_kbps && g_venc) {
         GstElementFactory *f = gst_element_get_factory(g_venc);
         gboolean bits = f && !strcmp(GST_OBJECT_NAME(f), "openh264enc");   /* others use kbit/s */
@@ -280,11 +282,17 @@ static gboolean adapt_bitrate(gpointer d) {
     return G_SOURCE_CONTINUE;
 }
 
-/* exits when the TV closes the connection */
+/* Listens to the TV ('S' = sharing with another device, 'F' = full speed);
+ * exits when the TV closes the connection. */
 static DWORD WINAPI reader(LPVOID p) {
     (void) p;
     char buf[256];
-    while (recv(g_sock, buf, sizeof(buf), 0) > 0) {}
+    int n;
+    while ((n = recv(g_sock, buf, sizeof(buf), 0)) > 0) {
+        char c = buf[n - 1];
+        if (c == 'S') InterlockedExchange(&g_max_kbps, SHARED_KBPS);
+        else if (c == 'F') InterlockedExchange(&g_max_kbps, MAX_KBPS);
+    }
     logf_("TV closed the connection");
     fail(3);
     return 0;

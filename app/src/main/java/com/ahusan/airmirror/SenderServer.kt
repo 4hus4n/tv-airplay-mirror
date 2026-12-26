@@ -33,6 +33,7 @@ class SenderServer(private val name: () -> String, private val listener: Listene
     private var udp: DatagramSocket? = null
     private val clients = java.util.concurrent.ConcurrentHashMap<String, Socket>()
     private var counter = 0
+    private val control = java.util.concurrent.Executors.newSingleThreadExecutor()
 
     fun start() {
         if (running) return
@@ -50,6 +51,17 @@ class SenderServer(private val name: () -> String, private val listener: Listene
 
     fun disconnect() {
         for (c in clients.values) try { c.close() } catch (_: Exception) {}
+    }
+
+    /**
+     * Tells the senders whether they share the TV (and its Wi-Fi) with another device:
+     * one byte, 'S' = shared, 'F' = full speed. Senders that don't know it ignore it.
+     */
+    fun setShared(shared: Boolean) {
+        val msg = if (shared) 'S'.code else 'F'.code
+        control.execute {
+            for (c in clients.values) try { c.getOutputStream().write(msg) } catch (_: Exception) {}
+        }
     }
 
     private fun discoveryLoop() {

@@ -191,9 +191,8 @@ class MainActivity : AppCompatActivity(), AirPlayServer.Listener, SenderServer.L
             tileOrder.add(id)
             ui.post {
                 if (tiles[id] === t && t.view == null) {
-                    val alone = tiles.size == 1
-                    if (!alone) for (other in tiles.values) if (other !== t) other.makeShared()
-                    stage.addView(t.createView(stage, alone))
+                    stage.addView(t.createView(stage))
+                    balance.run()
                     relabel()
                 }
             }
@@ -206,8 +205,28 @@ class MainActivity : AppCompatActivity(), AirPlayServer.Listener, SenderServer.L
         ui.post {
             t.view?.let { stage.removeView(it) }
             Thread { t.release() }.start()
+            ui.removeCallbacks(balance)
+            ui.postDelayed(balance, 300)   // once the plane it may have used is free
             relabel()
             updateIdle()
+        }
+    }
+
+    /**
+     * Gives the TV's single fast video plane to one device: a PC/phone sender if there is one
+     * (big, full-size picture), otherwise the iPhone. The rest is drawn through the GPU.
+     * The plane must be empty before it is handed over, so this repeats until it is.
+     */
+    private val balance: Runnable = object : Runnable {
+        override fun run() {
+            ui.removeCallbacks(this)
+            val all = tiles.values.toList()
+            val order = synchronized(tileOrder) { tileOrder.toList() }
+            val owner = tiles[order.firstOrNull { it != AIRPLAY } ?: order.firstOrNull() ?: return] ?: return
+            for (t in all) if (t !== owner) t.setDirect(false)
+            if (all.any { it !== owner && it.usesPlane }) ui.postDelayed(this, 100)
+            else owner.setDirect(true)
+            senderServer.setShared(all.size > 1)
         }
     }
 
