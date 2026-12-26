@@ -5,17 +5,11 @@
     android:background="#000000"
     android:keepScreenOn="true">
 
-    <com.ahusan.airmirror.AspectFrameLayout
-        android:id="@+id/videoFrame"
+    <!-- mirrored devices, side by side (phone portrait + PC landscape, etc.) -->
+    <com.ahusan.airmirror.StageLayout
+        android:id="@+id/stage"
         android:layout_width="match_parent"
-        android:layout_height="match_parent"
-        android:layout_gravity="center">
-
-        <SurfaceView
-            android:id="@+id/surface"
-            android:layout_width="match_parent"
-            android:layout_height="match_parent" />
-    </com.ahusan.airmirror.AspectFrameLayout>
+        android:layout_height="match_parent" />
 
     <!-- Idle / waiting screen -->
     <FrameLayout

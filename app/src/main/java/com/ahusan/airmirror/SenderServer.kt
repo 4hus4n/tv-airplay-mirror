@@ -20,17 +20,19 @@ import java.net.Socket
  */
 class SenderServer(private val name: () -> String, private val listener: Listener) {
 
+    /** Several devices (phones, PCs) can stream at the same time; each has its own id. */
     interface Listener {
-        fun onSenderConnected(phone: String)
-        fun onSenderVideo(data: ByteArray, ptsUs: Long)
-        fun onSenderAudio(data: ByteArray)
-        fun onSenderDisconnected()
+        fun onSenderConnected(id: String, name: String)
+        fun onSenderVideo(id: String, data: ByteArray, ptsUs: Long)
+        fun onSenderAudio(id: String, data: ByteArray)
+        fun onSenderDisconnected(id: String)
     }
 
     @Volatile private var running = false
     private var server: ServerSocket? = null
     private var udp: DatagramSocket? = null
-    @Volatile private var client: Socket? = null
+    private val clients = java.util.concurrent.ConcurrentHashMap<String, Socket>()
+    private var counter = 0
 
     fun start() {
         if (running) return
@@ -47,7 +49,7 @@ class SenderServer(private val name: () -> String, private val listener: Listene
     }
 
     fun disconnect() {
-        try { client?.close() } catch (_: Exception) {}
+        for (c in clients.values) try { c.close() } catch (_: Exception) {}
     }
 
     private fun discoveryLoop() {
@@ -80,17 +82,20 @@ class SenderServer(private val name: () -> String, private val listener: Listene
             server = ss
             while (running) {
                 val sock = ss.accept()
-                // a new phone takes over from the previous one
-                disconnect()
-                client = sock
-                Thread({ handle(sock) }, "SenderClient").start()
+                // the same device reconnecting replaces its old stream; others keep going
+                val host = sock.inetAddress.hostAddress
+                for (c in clients.values) if (c.inetAddress.hostAddress == host) try { c.close() } catch (_: Exception) {}
+                if (clients.size >= MAX_CLIENTS) { sock.close(); continue }
+                val id = "sender-${++counter}"
+                clients[id] = sock
+                Thread({ handle(id, sock) }, "SenderClient").start()
             }
         } catch (e: Exception) {
             if (running) Log.e(TAG, "accept stopped", e)
         }
     }
 
-    private fun handle(sock: Socket) {
+    private fun handle(id: String, sock: Socket) {
         var announced = false
         try {
             sock.tcpNoDelay = true
@@ -106,20 +111,18 @@ class SenderServer(private val name: () -> String, private val listener: Listene
                 when (type) {
                     1 -> {
                         announced = true
-                        listener.onSenderConnected(String(data, Charsets.UTF_8))
+                        listener.onSenderConnected(id, String(data, Charsets.UTF_8))
                     }
-                    2 -> listener.onSenderVideo(data, pts)
-                    3 -> listener.onSenderAudio(data)
+                    2 -> if (announced) listener.onSenderVideo(id, data, pts)
+                    3 -> if (announced) listener.onSenderAudio(id, data)
                 }
             }
         } catch (e: Exception) {
             Log.i(TAG, "phone disconnected: ${e.message}")
         } finally {
             try { sock.close() } catch (_: Exception) {}
-            if (client === sock) {
-                client = null
-                if (announced) listener.onSenderDisconnected()
-            }
+            clients.remove(id)
+            if (announced) listener.onSenderDisconnected(id)
         }
     }
 
@@ -127,5 +130,6 @@ class SenderServer(private val name: () -> String, private val listener: Listene
         private const val TAG = "SenderServer"
         const val STREAM_PORT = 47100
         const val DISCOVERY_PORT = 47101
+        const val MAX_CLIENTS = 3
     }
 }

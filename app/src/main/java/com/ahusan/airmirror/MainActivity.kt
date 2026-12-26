@@ -10,8 +10,6 @@ import android.os.Looper
 import android.provider.Settings
 import android.text.InputType
 import android.view.KeyEvent
-import android.view.SurfaceHolder
-import android.view.SurfaceView
 import android.view.View
 import android.view.WindowManager
 import android.widget.Button
@@ -25,13 +23,12 @@ import java.util.Locale
 import java.util.concurrent.Executors
 import kotlin.random.Random
 
-class MainActivity : AppCompatActivity(), AirPlayServer.Listener, VideoDecoder.Callback,
-    SenderServer.Listener {
+class MainActivity : AppCompatActivity(), AirPlayServer.Listener, SenderServer.Listener, Tile.Events {
 
     private val ui = Handler(Looper.getMainLooper())
     private val prefs by lazy { getSharedPreferences("airmirror", Context.MODE_PRIVATE) }
 
-    private lateinit var videoFrame: AspectFrameLayout
+    private lateinit var stage: StageLayout
     private lateinit var idleView: View
     private lateinit var deviceName: TextView
     private lateinit var statusText: TextView
@@ -41,8 +38,9 @@ class MainActivity : AppCompatActivity(), AirPlayServer.Listener, VideoDecoder.C
     private lateinit var updateBtn: Button
 
     private val server = AirPlayServer(this)
-    private val video = VideoDecoder(this)
-    private val audio = AudioPlayer()
+    /** Mirrored devices on screen (iPhone via AirPlay, phones/PCs via AirMirror Sender), shown side by side. */
+    private val tiles = java.util.concurrent.ConcurrentHashMap<String, Tile>()
+    private val tileOrder = java.util.Collections.synchronizedList(mutableListOf<String>())
     private val senderServer = SenderServer({ tvName() }, this)
     private var pendingUpdate: Updater.Info? = null
     private var updating = false
@@ -56,7 +54,7 @@ class MainActivity : AppCompatActivity(), AirPlayServer.Listener, VideoDecoder.C
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         setContentView(R.layout.activity_main)
 
-        videoFrame = findViewById(R.id.videoFrame)
+        stage = findViewById(R.id.stage)
         idleView = findViewById(R.id.idleView)
         deviceName = findViewById(R.id.deviceName)
         statusText = findViewById(R.id.statusText)
@@ -65,12 +63,6 @@ class MainActivity : AppCompatActivity(), AirPlayServer.Listener, VideoDecoder.C
         codeBtn = findViewById(R.id.codeBtn)
         updateBtn = findViewById(R.id.updateBtn)
         updateBtn.setOnClickListener { onUpdateClicked() }
-
-        findViewById<SurfaceView>(R.id.surface).holder.addCallback(object : SurfaceHolder.Callback {
-            override fun surfaceCreated(holder: SurfaceHolder) = video.setSurface(holder.surface)
-            override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {}
-            override fun surfaceDestroyed(holder: SurfaceHolder) = video.setSurface(null)
-        })
 
         findViewById<Button>(R.id.renameBtn).setOnClickListener { showRenameDialog() }
         codeBtn.setOnClickListener {
@@ -86,8 +78,6 @@ class MainActivity : AppCompatActivity(), AirPlayServer.Listener, VideoDecoder.C
         super.onStart()
         hideSystemUi()
         acquireMulticast()
-        video.start()
-        audio.start()
         startServer()
         senderServer.start()
     }
@@ -95,8 +85,7 @@ class MainActivity : AppCompatActivity(), AirPlayServer.Listener, VideoDecoder.C
     override fun onStop() {
         stopServer()
         senderServer.stop()
-        video.stop()
-        audio.stop()
+        for (id in tiles.keys.toList()) removeTile(id)
         multicastLock?.let { if (it.isHeld) it.release() }
         multicastLock = null
         super.onStop()
@@ -137,32 +126,25 @@ class MainActivity : AppCompatActivity(), AirPlayServer.Listener, VideoDecoder.C
 
     // ------------------------------------------------------------------ callbacks (background threads)
 
-    override fun onVideoData(data: ByteArray, ptsUs: Long) = video.push(data, ptsUs)
+    override fun onVideoData(data: ByteArray, ptsUs: Long) = tile(AIRPLAY, "iPhone").video.push(data, ptsUs)
 
     override fun onVideoSize(width: Int, height: Int) {
-        video.setSourceSize(width, height)
+        tile(AIRPLAY, "iPhone").video.setSourceSize(width, height)
     }
 
-    override fun onAudioFormat(ct: Int, spf: Int) = audio.setFormat(ct)
+    override fun onAudioFormat(ct: Int, spf: Int) = tile(AIRPLAY, "iPhone").audio.setFormat(ct)
 
-    override fun onAudioData(data: ByteArray, ct: Int) = audio.push(data, ct)
+    override fun onAudioData(data: ByteArray, ct: Int) = tile(AIRPLAY, "iPhone").audio.push(data, ct)
 
-    override fun onVolume(fraction: Float) = audio.setVolume(fraction)
+    override fun onVolume(fraction: Float) { tiles[AIRPLAY]?.audio?.setVolume(fraction) }
 
     override fun onConnections(count: Int) {
-        if (count == 0) ui.post {
-            mirroring = false
-            video.reset()
-            audio.flush()
-            pinView.visibility = View.GONE
-            idleView.visibility = View.VISIBLE
-            refreshIdleTexts()
-            findViewById<Button>(R.id.renameBtn).requestFocus()
-        }
+        if (count == 0) removeTile(AIRPLAY)
     }
 
     override fun onClient(name: String) {
-        ui.post { showToast("Connecting: $name") }
+        val t = tile(AIRPLAY, name)
+        ui.post { t.name = name; relabel(); showToast("Connecting: $name") }
     }
 
     override fun onPin(pin: String) {
@@ -175,35 +157,81 @@ class MainActivity : AppCompatActivity(), AirPlayServer.Listener, VideoDecoder.C
         }
     }
 
-    override fun onFlushVideo() = video.reset()
+    override fun onFlushVideo() { tiles[AIRPLAY]?.video?.reset() }
 
-    override fun onFlushAudio() = audio.flush()
+    override fun onFlushAudio() { tiles[AIRPLAY]?.audio?.flush() }
 
-    override fun onFirstFrame() {
-        ui.post {
-            mirroring = true
-            pinView.visibility = View.GONE
-            idleView.visibility = View.GONE
+    // ------------------------------------------------------------------ Android phones / PCs (AirMirror Sender)
+
+    override fun onSenderConnected(id: String, name: String) {
+        tile(id, name).audio.setFormat(4)   // AAC-LC 44.1 kHz stereo
+        ui.post { showToast("Connecting: $name") }
+    }
+
+    override fun onSenderVideo(id: String, data: ByteArray, ptsUs: Long) { tiles[id]?.video?.push(data, ptsUs) }
+
+    override fun onSenderAudio(id: String, data: ByteArray) { tiles[id]?.audio?.push(data, 4) }
+
+    override fun onSenderDisconnected(id: String) = removeTile(id)
+
+    // ------------------------------------------------------------------ split screen
+
+    /** Gets or creates the tile for a device (any thread); its view is added on the UI thread. */
+    private fun tile(id: String, name: String): Tile {
+        tiles[id]?.let { return it }
+        synchronized(tiles) {
+            tiles[id]?.let { return it }
+            val t = Tile(id, name, this)
+            tiles[id] = t
+            tileOrder.add(id)
+            ui.post {
+                if (tiles[id] === t && t.view == null) {
+                    stage.addView(t.createView(stage))
+                    relabel()
+                }
+            }
+            return t
         }
     }
 
-    override fun onVideoSizeChanged(width: Int, height: Int) {
-        ui.post { videoFrame.setAspectRatio(width, height) }
+    private fun removeTile(id: String) {
+        val t = synchronized(tiles) { tileOrder.remove(id); tiles.remove(id) } ?: return
+        ui.post {
+            t.view?.let { stage.removeView(it) }
+            Thread { t.release() }.start()
+            relabel()
+            updateIdle()
+        }
     }
 
-    // ------------------------------------------------------------------ Android phones (AirMirror Sender)
-
-    override fun onSenderConnected(phone: String) {
-        video.reset()
-        audio.setFormat(4)   // AAC-LC 44.1 kHz stereo
-        ui.post { showToast("Connecting: $phone") }
+    /** Labels show only when more than one device is on screen. */
+    private fun relabel() {
+        val visible = tiles.size > 1
+        for (t in tiles.values) t.setLabel(t.name, visible)
     }
 
-    override fun onSenderVideo(data: ByteArray, ptsUs: Long) = video.push(data, ptsUs)
+    private fun updateIdle() {
+        val showing = tiles.values.any { it.hasPicture }
+        mirroring = showing
+        if (showing) {
+            pinView.visibility = View.GONE
+            idleView.visibility = View.GONE
+        } else if (tiles.isEmpty()) {
+            pinView.visibility = View.GONE
+            idleView.visibility = View.VISIBLE
+            refreshIdleTexts()
+            findViewById<Button>(R.id.renameBtn).requestFocus()
+        }
+    }
 
-    override fun onSenderAudio(data: ByteArray) = audio.push(data, 4)
+    override fun onTileFirstFrame(tile: Tile) {
+        tile.hasPicture = true
+        ui.post { updateIdle() }
+    }
 
-    override fun onSenderDisconnected() = onConnections(0)
+    override fun onTileResized(tile: Tile) {
+        ui.post { stage.requestLayout() }
+    }
 
     // ------------------------------------------------------------------ updates
 
@@ -356,5 +384,9 @@ class MainActivity : AppCompatActivity(), AirPlayServer.Listener, VideoDecoder.C
         } catch (_: Exception) {
             null
         }
+    }
+
+    companion object {
+        private const val AIRPLAY = "airplay"
     }
 }
