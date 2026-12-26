@@ -20,7 +20,7 @@ class VideoDecoder(private val callback: Callback) {
         fun onVideoSizeChanged(width: Int, height: Int)
     }
 
-    private class Packet(val data: ByteArray, val ptsUs: Long)
+    private class Packet(val data: ByteArray, val ptsUs: Long, val key: Boolean = isKey(data))
 
     private val queue = LinkedBlockingQueue<Packet>()
     private val lock = Object()
@@ -30,6 +30,7 @@ class VideoDecoder(private val callback: Callback) {
     private var thread: Thread? = null
 
     private var codec: MediaCodec? = null
+    private val drainInfo = MediaCodec.BufferInfo()
     private var currentSps: ByteArray? = null
     private var lastKeyPacket: Packet? = null
     private var waitForKeyFrame = true
@@ -81,12 +82,20 @@ class VideoDecoder(private val callback: Callback) {
 
     fun push(data: ByteArray, ptsUs: Long) {
         if (!running) return
-        // if the decoder falls behind, drop everything up to the next keyframe
-        if (queue.size > 90) {
-            queue.clear()
-            waitForKeyFrame = true
+        val pkt = Packet(data, ptsUs)
+        queue.offer(pkt)
+        // Falling behind: skip ahead to the newest keyframe if there is one. Never drop
+        // ordinary frames on their own: iPhones send keyframes rarely, so a gap would
+        // freeze the picture until the next one.
+        if (queue.size > 45) {
+            val newestKey = queue.lastOrNull { it.key }
+            if (newestKey != null && newestKey !== queue.peek()) {
+                while (queue.peek() !== newestKey && queue.isNotEmpty()) queue.poll()
+            } else if (queue.size > 600) {
+                queue.clear()
+                waitForKeyFrame = true
+            }
         }
-        queue.offer(Packet(data, ptsUs))
     }
 
     // ---------------------------------------------------------------------
@@ -138,8 +147,13 @@ class VideoDecoder(private val callback: Callback) {
         }
         val c = codec ?: return
 
-        val index = c.dequeueInputBuffer(20_000)
-        if (index < 0) return   // decoder busy: frame dropped
+        // wait for a free input buffer, emptying finished frames meanwhile (never drop the frame)
+        var index = c.dequeueInputBuffer(5_000)
+        while (index < 0) {
+            if (!running || flushRequested) return
+            drain(drainInfo)
+            index = c.dequeueInputBuffer(5_000)
+        }
         val buf: ByteBuffer = c.getInputBuffer(index) ?: return
         buf.clear()
         if (pkt.data.size > buf.capacity()) {
@@ -223,6 +237,20 @@ class VideoDecoder(private val callback: Callback) {
     companion object {
         private const val TAG = "VideoDecoder"
         private val START = byteArrayOf(0, 0, 0, 1)
+
+        /** True if the access unit starts with an SPS or IDR slice (checks only the first bytes). */
+        fun isKey(d: ByteArray): Boolean {
+            val end = minOf(d.size - 4, 512)
+            var i = 0
+            while (i < end) {
+                if (d[i].toInt() == 0 && d[i + 1].toInt() == 0 && d[i + 2].toInt() == 1) {
+                    val t = d[i + 3].toInt() and 0x1f
+                    if (t == 7 || t == 5) return true
+                    i += 3
+                } else i++
+            }
+            return false
+        }
 
         /** Split an Annex-B buffer into NAL units (without start codes). */
         fun splitNals(d: ByteArray): List<ByteArray> {

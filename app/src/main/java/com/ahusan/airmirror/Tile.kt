@@ -87,11 +87,22 @@ class Tile(val id: String, @Volatile var name: String, private val events: Event
         return frame
     }
 
-    /** UI thread. */
+    private val hideLabel = Runnable { label?.animate()?.alpha(0f)?.setDuration(600)?.start() }
+
+    /** UI thread. Shows the name for a few seconds, then fades it out. */
     fun setLabel(text: String, visible: Boolean) {
         name = text
-        label?.text = text
-        label?.visibility = if (visible) View.VISIBLE else View.GONE
+        val l = label ?: return
+        l.text = text
+        l.removeCallbacks(hideLabel)
+        l.animate().cancel()
+        if (visible) {
+            l.visibility = View.VISIBLE
+            l.alpha = 1f
+            l.postDelayed(hideLabel, 4000)
+        } else {
+            l.visibility = View.GONE
+        }
     }
 
     fun release() {
